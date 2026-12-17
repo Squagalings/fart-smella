@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elevator Panic</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1d1a22; color: #fff; font-family: system-ui, sans-serif; user-select: none; }
+  canvas { display: block; }
+  #hud { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); width: min(560px, 94vw); padding: 12px 16px; border-radius: 14px; background: #17141ddd; pointer-events: none; }
+  .row { display: grid; grid-template-columns: 120px 1fr; align-items: center; gap: 10px; margin: 5px 0; font-weight: 700; font-size: 14px; }
+  .bar { height: 18px; border-radius: 9px; background: #ffffff22; overflow: hidden; }
+  .bar div { height: 100%; width: 0; border-radius: 9px; }
+  #gas { background: #8fd14f; } #sus { background: #ff5b4d; }
+  #status { margin-top: 8px; padding: 6px; border-radius: 8px; text-align: center; font-weight: 800; }
+  #bubble { position: fixed; padding: 8px 14px; border-radius: 14px; background: #fff; color: #222; font-weight: 800; transform: translate(-50%, -100%); display: none; pointer-events: none; white-space: nowrap; }
+  #toot { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); touch-action: none; }
+  button { padding: 15px 26px; border: 0; border-radius: 12px; font: 800 17px system-ui, sans-serif; background: #8fd14f; color: #17240b; cursor: pointer; }
+  #screen { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #0009; }
+  .card { max-width: 460px; margin: 16px; padding: 28px 32px; border-radius: 18px; background: #2c2735; text-align: center; line-height: 1.6; }
+  .card h1 { margin: 0 0 6px; font-size: 38px; line-height: 1.15; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="hud">
+  <div class="row"><span>Fart-o-meter</span><div class="bar"><div id="gas"></div></div></div>
+  <div class="row"><span>Suspicion</span><div class="bar"><div id="sus"></div></div></div>
+  <div class="row"><span id="level">Level 1</span><span id="time"></span></div>
+  <div id="status"></div>
+</div>
+<div id="bubble"></div>
+<button id="toot">Hold to let it out (Space)</button>
+<div id="screen"><div class="card">
+  <h1 id="title">Elevator Panic</h1>
+  <p id="text">You had beans for lunch. Empty the fart-o-meter before time runs out, but only let it out when you're alone or when a loud noise covers it.</p>
+  <button id="go">Get in the elevator</button>
+</div></div>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- Settings you can change ----------
+const ROUND_TIME = 75;       // seconds to empty the meter
+const START_GAS = 75;        // how full you start (100 = disaster)
+const GAS_RISE = 0.9;        // how fast it builds up by itself, per second
+const RELEASE = 15;          // how fast it empties while you hold, per second
+const CAUGHT_SPEED = 40;     // how fast suspicion rises if people hear you
+const CALM_DOWN = 3;         // how fast suspicion fades
+const MAX_PEOPLE = 4;
+
+const $ = id => document.getElementById(id);
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = list => list[Math.floor(Math.random() * list.length)];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+// ---------- Scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#1d1a22');
+const camera = new THREE.PerspectiveCamera(68, 1, 0.05, 40);
+scene.add(new THREE.HemisphereLight('#fff4e0', '#6b5a50', 2));
+const lamp = new THREE.PointLight('#ffe6bd', 9, 9);
+lamp.position.set(0, 2.5, .2);
+const hallLamp = new THREE.PointLight('#ffffff', 9, 8);
+hallLamp.position.set(0, 2.4, -3.2);
+scene.add(lamp, hallLamp);
+
+const paint = color => new THREE.MeshLambertMaterial({ color });
+function add(parent, geometry, material, x = 0, y = 0, z = 0) {
+  const mesh = new THREE.Mesh(geometry, typeof material === 'string' ? paint(material) : material);
+  mesh.position.set(x, y, z);
+  parent.add(mesh);
+  return mesh;
+}
+const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
+function screen(w, h, draw) {          // a little picture we can redraw
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const g = canvas.getContext('2d'), map = new THREE.CanvasTexture(canvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  const redraw = (...args) => { draw(g, ...args); map.needsUpdate = true; };
+  return { material: new THREE.MeshBasicMaterial({ map }), redraw };
+}
+
+// ---------- Elevator ----------
+const WALL = '#b98b5e', TRIM = '#d9b36c';
+add(scene, box(3.4, .1, 3.9), '#7a3b46', 0, -.05, .25);                         // carpet
+add(scene, box(3.4, .1, 3.9), '#efe3cc', 0, 2.75, .25);                         // ceiling
+add(scene, box(1.2, .03, 1.2), new THREE.MeshBasicMaterial({ color: '#fff6dd' }), 0, 2.69, .2);
+for (const s of [-1, 1]) {
+  add(scene, box(.1, 2.7, 3.9), WALL, s * 1.75, 1.35, .25);                     // side walls
+  add(scene, box(.9, 2.7, .1), WALL, s * 1.25, 1.35, -1.7);                     // beside the doors
+  add(scene, box(.06, .06, 3.4), TRIM, s * 1.63, 1.0, .2);                      // handrails
+  add(scene, box(.05, 2.2, .14), TRIM, s * .8, 1.1, -1.7);                      // door frame
+}
+add(scene, box(1.6, .5, .1), WALL, 0, 2.45, -1.7);
+const doorPanels = [-1, 1].map(s => add(scene, box(.82, 2.2, .05), '#c9ced6', s * .4, 1.1, -1.8));
+
+const floorSign = screen(256, 96, (g, number, arrow) => {
+  g.fillStyle = '#15110f'; g.fillRect(0, 0, 256, 96);
+  g.fillStyle = '#ff9d3c'; g.font = 'bold 68px monospace'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(`${arrow} ${number}`, 128, 52);
+});
+add(scene, new THREE.PlaneGeometry(.64, .24), floorSign.material, 0, 2.42, -1.64);
+const notice = screen(300, 380, g => {
+  g.fillStyle = '#fff8e8'; g.fillRect(0, 0, 300, 380);
+  g.fillStyle = '#b3372c'; g.fillRect(0, 0, 300, 84);
+  g.textAlign = 'center'; g.fillStyle = '#fff'; g.font = 'bold 42px sans-serif'; g.fillText('NOTICE', 150, 57);
+  g.fillStyle = '#2c2735'; g.font = 'bold 32px sans-serif';
+  ['No smoking', 'No singing', 'No tooting', 'We will know.'].forEach((t, i) => g.fillText(t, 150, 148 + i * 60));
+});
+notice.redraw();
+add(scene, new THREE.PlaneGeometry(.55, .7), notice.material, -1.25, 1.75, -1.64);
+add(scene, box(.3, .8, .03), '#c9ced6', 1.25, 1.35, -1.64);
+for (let i = 0; i < 10; i++)
+  add(scene, new THREE.SphereGeometry(.03, 12, 8), i === 3 ? new THREE.MeshBasicMaterial({ color: '#ffcf5a' }) : '#f4efe4', 1.18 + (i % 2) * .14, 1.07 + Math.floor(i / 2) * .14, -1.62);
+
+// Hallway outside
+add(scene, box(7, .1, 3.2), '#8d8577', 0, -.05, -3.35);
+const hallWall = add(scene, box(7, 3, .1), '#7fb0c9', 0, 1.5, -4.8);
+const hallSign = screen(256, 256, (g, number) => {
+  g.fillStyle = '#fff8e8'; g.fillRect(0, 0, 256, 256);
+  g.fillStyle = '#2c2735'; g.font = 'bold 150px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(number, 128, 138);
+});
+add(scene, new THREE.PlaneGeometry(.8, .8), hallSign.material, 0, 1.75, -4.74);
+
+// ---------- People ----------
+const SKINS = ['#f2c9a5', '#d9a07a', '#a86d47', '#6f452c'], HAIR = ['#2b1d16', '#6a3d22', '#d8a545', '#9a9a9a', '#b3432c'],
+      CLOTHES = ['#3f6fb5', '#c2504a', '#4d8a5c', '#8a5aa8', '#e0a03c', '#46505e', '#d77fa1'];
+const SPOTS = [[-1.1, -.55], [1.1, -.55], [-.5, -1.05], [.5, -1.05]];
+let people = [];
+
+// ---------- Reactions ----------
+const emoji = face => {
+  const s = screen(128, 128, g => { g.font = '96px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(face, 64, 70); });
+  s.redraw();
+  return s.material.map;
+};
+const FACES = { stinky: emoji('🤢'), stare: emoji('😠') };
+const DOWN = new THREE.Vector3(0, -1, 0), reach = new THREE.Vector3(), aim = new THREE.Quaternion();
+
+function makeArm(body, side, shirt, skin) {
+  const arm = new THREE.Group();
+  arm.position.set(side * .29, 1.36, 0);                       // the shoulder
+  arm.rotation.z = side * .12;
+  add(arm, new THREE.CapsuleGeometry(.065, .42, 4, 10), shirt, 0, -.26, 0);
+  add(arm, new THREE.SphereGeometry(.07, 12, 8), skin, 0, -.56, 0);
+  arm.userData.rest = arm.quaternion.clone();
+  body.add(arm);
+  return arm;
+}
+function moveArm(arm, x, y, z, amount) {                       // 0 = hanging down, 1 = hand at x, y, z
+  reach.set(x, y, z).sub(arm.position);
+  arm.scale.y = 1 + (reach.length() / .56 - 1) * amount;
+  aim.setFromUnitVectors(DOWN, reach.normalize());
+  arm.quaternion.copy(arm.userData.rest).slerp(aim, amount);
+}
+function moodOf(p) {
+  if (p.queue || p.leaving || p.path.length) return null;
+  p.style ??= pick(['stare', 'stinky']);
+  if (game.mode === 'burst') return 'stinky';
+  if (game.mode === 'caught' || (game.mode === 'play' && game.sus > 40)) return p.style;
+  return game.mode === 'play' && game.stink > 35 ? 'stinky' : null;
+}
+function showMood(p, dt) {
+  const mood = moodOf(p), t = performance.now() / 1000 + p.step;
+  if (mood) p.lastMood = mood;
+  p.react ??= 0;
+  p.react += ((mood ? 1 : 0) - p.react) * (1 - Math.exp(-7 * dt));
+  const k = p.react, stinky = p.lastMood === 'stinky', [left, right] = p.body.userData.arms;
+  if (stinky) {
+    moveArm(right, .02, 1.59, .24, k);                                  // pinch nose
+    moveArm(left, -.2 + Math.sin(t * 14) * .15, 1.6, .4, k);            // fan the air
+  } else {
+    moveArm(right, -.13, 1.18, .29, k);                                 // cross arms
+    moveArm(left, .13, 1.1, .31, k);
+  }
+  p.body.rotation.x = (stinky ? -.1 : .12) * k;                         // lean away or lean in
+  if (!p.emoji) {
+    p.emoji = new THREE.Sprite(new THREE.SpriteMaterial({ map: FACES.stare, transparent: true, depthTest: false }));
+    p.body.add(p.emoji);
+  }
+  p.emoji.visible = k > .05;
+  p.emoji.material.map = FACES[p.lastMood] ?? FACES.stare;
+  p.emoji.position.set(0, 2.14 + Math.sin(t * 5) * .03, 0);
+  p.emoji.scale.setScalar(Math.max(.01, .32 * k));
+}
+
+function makePerson(stops, queue) {
+  const body = new THREE.Group(), skin = pick(SKINS), shirt = pick(CLOTHES), trousers = pick(['#2c3140', '#5a4a3c', '#34465c']);
+  for (const s of [-1, 1]) {
+    add(body, new THREE.CylinderGeometry(.09, .08, .8, 12), trousers, s * .12, .4, 0);
+    add(body, box(.14, .08, .28), '#1d1a1a', s * .12, .04, .05);
+    (body.userData.arms ??= []).push(makeArm(body, s, shirt, skin));
+    add(body, new THREE.SphereGeometry(.032, 10, 8), '#ffffff', s * .07, 1.66, .165);
+    add(body, new THREE.SphereGeometry(.018, 10, 8), '#1a1515', s * .07, 1.66, .192);
+  }
+  add(body, new THREE.CapsuleGeometry(.23, .4, 6, 16), shirt, 0, 1.06, 0);
+  add(body, new THREE.SphereGeometry(.19, 20, 16), skin, 0, 1.63, 0);
+  add(body, new THREE.SphereGeometry(.035, 10, 8), skin, 0, 1.61, .195);
+  add(body, box(.09, .016, .02), '#7a2f2c', 0, 1.54, .172);
+  const hair = pick(HAIR);
+  add(body, new THREE.SphereGeometry(.205, 20, 12, 0, Math.PI * 2, 0, Math.PI * .5), hair, 0, 1.66, -.02).rotation.x = -.35;
+  const brows = [-1, 1].map(s => add(body, box(.07, .016, .02), hair, s * .07, 1.715, .175));
+  if (Math.random() < .3) {
+    add(body, new THREE.CylinderGeometry(.15, .17, .16, 20), shirt, 0, 1.86, 0);
+    add(body, new THREE.CylinderGeometry(.27, .27, .02, 20), shirt, 0, 1.79, 0);
+  }
+  body.scale.setScalar(rand(.9, 1.03));
+  scene.add(body);
+  return { body, brows, stops, queue, path: [], spot: null, leaving: false, inside: false, angle: Math.PI, step: rand(0, 6) };
+}
+function sendInside(p) {
+  p.spot = pick(SPOTS.filter(s => !people.some(q => q.spot === s)));
+  p.path = [[0, -1.85], p.spot];
+  p.queue = false;
+}
+function sendOutside(p) {
+  p.leaving = true; p.spot = null;
+  p.path = [[0, -1.5], [0, -2.5], [pick([-1, 1]) * 2.8, -3.3]];
+}
+function updatePeople(dt) {
+  for (const p of people) {
+    const at = p.body.position;
+    let face = Math.PI;                                        // normally they watch the doors
+    if (p.path.length) {
+      const [x, z] = p.path[0], dx = x - at.x, dz = z - at.z, far = Math.hypot(dx, dz), step = 2 * dt;
+      face = Math.atan2(dx, dz);
+      p.step += dt * 11;
+      if (far <= step) { at.x = x; at.z = z; p.path.shift(); } else { at.x += dx / far * step; at.z += dz / far * step; }
+      at.y = Math.abs(Math.sin(p.step)) * .04;
+    } else {
+        at.y = 0;
+        if (p.queue) face = 0;
+        else if (moodOf(p)) face = Math.atan2(camera.position.x - at.x, camera.position.z - at.z);    }
+    const turn = Math.atan2(Math.sin(face - p.angle), Math.cos(face - p.angle));
+    p.angle += turn * (1 - Math.exp(-8 * dt));
+    p.body.rotation.y = p.angle;
+    p.brows.forEach((b, i) => { b.rotation.z = (i ? 1 : -1) * clamp(game.sus / 100, 0, 1) * .6; });   // grumpy eyebrows
+    p.inside = at.z > -1.7;
+    showMood(p, dt);
+  }
+  people = people.filter(p => {
+    if (p.leaving && !p.path.length) { scene.remove(p.body); return false; }
+    return true;
+  });
+}
+
+// ---------- Elevator trips ----------
+const lift = { state: 'moving', t: 4, floor: 1, next: 2, doors: 0, busyStops: 0, invited: false };
+const arrow = () => lift.next > lift.floor ? '▲' : '▼';
+function chooseFloor() {
+  do lift.next = Math.floor(rand(1, 21)); while (lift.next === lift.floor);
+  floorSign.redraw(lift.floor, arrow());
+}
+function arrive() {
+  lift.floor = lift.next;
+  floorSign.redraw(lift.floor, '•');
+  hallSign.redraw(lift.floor);
+  hallWall.material.color.set(pick(['#7fb0c9', '#c99a7f', '#9cc98f', '#c98fb5', '#d1c07a']));
+  tone(880, .25); tone(660, .4, .22);
+  const giveBreak = lift.busyStops >= 3;                       // you always get some time alone
+  for (const p of people) if (--p.stops <= 0 || giveBreak) p.leaveNext = true;
+  const staying = people.filter(p => !p.leaveNext).length;
+  let joining = Math.min(Math.floor(rand(0, 3)), MAX_PEOPLE - staying);
+  if (giveBreak || (staying === 0 && Math.random() < .35)) joining = 0;
+  lift.busyStops = staying + joining ? lift.busyStops + 1 : 0;
+  for (let i = 0; i < joining; i++) {
+    const p = makePerson(Math.ceil(rand(0, 3)), true);
+    p.body.position.set(i ? .4 : -.4, 0, -2.9 - i * .4);
+    p.angle = 0;
+    people.push(p);
+  }
+}
+function updateLift(dt) {
+  lift.t -= dt;
+  if (lift.state === 'moving' && lift.t <= 0) {
+    arrive();
+    lift.state = 'opening'; lift.t = .8;
+  } else if (lift.state === 'opening') {
+    lift.doors = clamp(1 - lift.t / .8, 0, 1);
+    if (lift.t <= 0) {
+      people.filter(p => p.leaveNext).forEach(sendOutside);
+      lift.state = 'open'; lift.t = .9; lift.invited = false;
+    }
+  } else if (lift.state === 'open') {
+    if (!lift.invited && !people.some(p => p.leaving && p.inside)) { people.filter(p => p.queue).forEach(sendInside); lift.invited = true; }
+    if (lift.invited && lift.t <= 0 && !people.some(p => p.path.length)) { lift.state = 'closing'; lift.t = .8; }
+  } else if (lift.state === 'closing') {
+    lift.doors = clamp(lift.t / .8, 0, 1);
+    if (lift.t <= 0) { lift.state = 'moving'; lift.t = rand(4.5, 7); chooseFloor(); }
+  }
+  doorPanels.forEach((d, i) => { d.position.x = (i ? 1 : -1) * (.4 + .8 * lift.doors); });
+}
+
+// ---------- Sounds (all made in code) ----------
+let audio, hiss;
+function tone(pitch, length, delay = 0, type = 'sine', volume = .12) {
+  if (!audio) return;
+  const t = audio.currentTime + delay, o = audio.createOscillator(), g = audio.createGain();
+  o.type = type; o.frequency.value = pitch;
+  g.gain.setValueAtTime(volume, t);
+  g.gain.exponentialRampToValueAtTime(.001, t + length);
+  o.connect(g).connect(audio.destination);
+  o.start(t); o.stop(t + length);
+}
+function burst(pitch, length, delay = 0, volume = .5) {        // rough noise, for coughs and crashes
+  if (!audio) return;
+  const t = audio.currentTime + delay, n = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+  n.buffer = hiss; f.type = 'bandpass'; f.frequency.value = pitch; f.Q.value = 1.2;
+  g.gain.setValueAtTime(volume, t);
+  g.gain.exponentialRampToValueAtTime(.001, t + length);
+  n.connect(f).connect(g).connect(audio.destination);
+  n.start(t, Math.random()); n.stop(t + length);
+}
+let toot = null;
+function startToot() {
+  if (!audio || toot) return;
+  const o = audio.createOscillator(), flap = audio.createOscillator(), depth = audio.createGain(), wobble = audio.createGain(),
+        f = audio.createBiquadFilter(), g = audio.createGain();
+  o.type = 'sawtooth'; o.frequency.value = rand(65, 115);
+  flap.type = 'triangle'; flap.frequency.value = rand(17, 30); depth.gain.value = .5; wobble.gain.value = .5;
+  f.type = 'lowpass'; f.frequency.value = 520;
+  g.gain.setValueAtTime(.001, audio.currentTime);
+  g.gain.exponentialRampToValueAtTime(.3, audio.currentTime + .04);
+  flap.connect(depth).connect(wobble.gain);
+  o.connect(wobble).connect(f).connect(g).connect(audio.destination);
+  o.start(); flap.start();
+  toot = { o, flap, g };
+}
+function stopToot() {
+  if (!toot) return;
+  const { o, flap, g } = toot, t = audio.currentTime;
+  g.gain.cancelScheduledValues(t);
+  g.gain.setTargetAtTime(0, t, .03);
+  o.stop(t + .2); flap.stop(t + .2);
+  toot = null;
+}
+
+// ---------- Cover noises ----------
+const NOISES = [
+  { warn: '*ahem*', text: 'COUGH! COUGH!', time: 1.9, play: n => { for (let t = 0; t < n; t += .42) burst(rand(700, 1000), .26, t, .9); } },
+  { warn: 'Ah... ahh...', text: 'ACHOOOO!', time: 1.4, play: n => { burst(1800, n, 0, 1); burst(600, .6, .05, .9); } },
+  { warn: '*bzzt*', text: '♪ RING RING ♪', time: 2.6, play: n => { for (let t = 0; t < n; t += .16) tone(t % .32 < .16 ? 980 : 1240, .15, t, 'square', .07); } },
+  { warn: 'Heh...', text: 'HA HA HA HA!', time: 2.1, play: n => { for (let t = 0, i = 0; t < n; t += .2, i++) tone(330 - (i % 4) * 28, .16, t, 'sawtooth', .12); } },
+  { warn: '*creak*', text: 'CLANK! RATTLE! CLANK!', time: 2.4, lift: true, play: n => { for (let t = 0; t < n; t += .24) { burst(300, .2, t, 1); tone(rand(150, 230), .18, t, 'square', .08); } } }
+];
+let noise = null;
+function updateNoise(dt) {
+  if (noise) {
+    noise.t += dt;
+    if (!noise.loud && noise.t > .65) { noise.loud = true; noise.play(noise.time); }
+    if (noise.t > .65 + noise.time) { noise = null; game.nextNoise = rand(2.2, 4.8); }
+    return;
+  }
+  game.nextNoise -= dt;
+  const inside = people.filter(p => p.inside && !p.leaving && !p.path.length);
+  if (game.nextNoise <= 0 && inside.length) {
+    const kind = pick(NOISES);
+    noise = { ...kind, who: kind.lift ? null : pick(inside), t: 0, loud: false };
+  }
+}
+const bubbleAt = new THREE.Vector3();
+function drawBubble() {
+  const b = $('bubble');
+  b.style.display = noise ? 'block' : 'none';
+  if (!noise) return;
+  b.textContent = noise.loud ? noise.text : noise.warn;
+  b.style.fontSize = noise.loud ? '24px' : '15px';
+  b.style.background = noise.loud ? '#ffe36b' : '#fff';
+  if (noise.who) bubbleAt.copy(noise.who.body.position).setY(1.98); else bubbleAt.set(0, 2.25, -1.6);
+  bubbleAt.project(camera);
+  b.style.left = clamp((bubbleAt.x + 1) / 2 * innerWidth, 120, innerWidth - 120) + 'px';
+  b.style.top = clamp((1 - bubbleAt.y) / 2 * innerHeight, 205, innerHeight - 100) + 'px';
+}
+
+// ---------- Green clouds ----------
+const puffMap = new THREE.CanvasTexture((() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d'), fade = g.createRadialGradient(64, 64, 4, 64, 64, 62);
+  fade.addColorStop(0, 'rgba(170,215,70,.75)'); fade.addColorStop(1, 'rgba(120,170,40,0)');
+  g.fillStyle = fade; g.fillRect(0, 0, 128, 128);
+  return c;
+})());
+const puffs = Array.from({ length: 45 }, () => {
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: puffMap, transparent: true, depthWrite: false, opacity: 0 }));
+  scene.add(sprite);
+  return { sprite, life: 0, speed: new THREE.Vector3() };
+});
+let puffTimer = 0;
+function updatePuffs(dt) {
+  puffTimer -= dt;
+  if (game.releasing && puffTimer <= 0) {
+    const p = puffs.find(q => q.life <= 0);
+    if (p) { p.life = 1; p.sprite.position.set(rand(-.7, .7), rand(.5, .9), rand(.6, 1)); p.speed.set(rand(-.25, .25), rand(.2, .5), rand(-.8, -.3)); }
+    puffTimer = .07;
+  }
+  for (const p of puffs) {
+    p.life = Math.max(0, p.life - dt / 2.8);
+    p.sprite.position.addScaledVector(p.speed, dt);
+    p.sprite.scale.setScalar(.4 + (1 - p.life) * 1.3);
+    p.sprite.material.opacity = Math.sin(p.life * Math.PI) * .6;
+  }
+}
+
+// ---------- Game rules ----------
+const game = { mode: 'menu', level: 1, gas: START_GAS, sus: 0, stink: 0, time: ROUND_TIME, nextNoise: 2, grace: 0, releasing: false };
+let holding = false;
+
+function start() {
+  audio ??= new AudioContext();
+  audio.resume();
+  if (!hiss) {
+    hiss = audio.createBuffer(1, audio.sampleRate * 4, audio.sampleRate);
+    const data = hiss.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  }
+  people.forEach(p => scene.remove(p.body));
+  people = [];
+  for (let i = 0; i < 2; i++) {
+    const p = makePerson(i + 1, false);
+    p.spot = SPOTS[i]; p.inside = true;
+    p.body.position.set(p.spot[0], 0, p.spot[1]);
+    people.push(p);
+  }
+  noise = null; holding = false;
+  Object.assign(lift, { state: 'moving', t: 5, doors: 0, busyStops: 0 });
+  chooseFloor();
+  Object.assign(game, { mode: 'play', gas: START_GAS, sus: 0, stink: 0, time: ROUND_TIME, nextNoise: 2, grace: 0, releasing: false });
+  $('screen').style.display = 'none';
+  $('go').blur();
+}
+function finish(mode, title, text, button) {
+  game.mode = mode; game.releasing = holding = false;
+  stopToot();
+  if (mode === 'won') { game.level++; [523, 659, 784, 1047].forEach((n, i) => tone(n, .3, i * .12, 'triangle', .2)); }
+  else { tone(220, .5, 0, 'sawtooth'); tone(150, .8, .35, 'sawtooth'); if (mode === 'caught') game.sus = 100; }
+  setTimeout(() => {
+    $('title').textContent = title; $('text').textContent = text; $('go').textContent = button;
+    $('screen').style.display = 'flex';
+    }, mode === 'caught' ? 3000 : 1300);
+}
+function play(dt) {
+  updateLift(dt);
+  updateNoise(dt);
+  const witnesses = people.filter(p => p.inside || lift.doors > .3).length;
+  if (noise?.loud) game.grace = .25;                          // a tiny bit of mercy when a noise ends
+  else game.grace = Math.max(0, game.grace - dt);
+  const covered = game.grace > 0, safe = !witnesses || covered;
+
+  game.releasing = holding;
+  if (holding) {
+    startToot();
+    if (toot && Math.random() < dt * 9) toot.o.frequency.setTargetAtTime(rand(55, 135), audio.currentTime, .04);
+    game.gas -= RELEASE * dt;
+    game.stink = Math.min(100, game.stink + 16 * dt);
+    if (!safe) game.sus += CAUGHT_SPEED * (.8 + .2 * witnesses) * dt;
+  } else {
+    stopToot();
+    game.gas += (GAS_RISE + (game.level - 1) * .25) * dt;
+    game.sus -= CALM_DOWN * dt;
+  }
+  game.stink = Math.max(0, game.stink - (lift.doors > .5 ? 20 : 7) * dt);
+  if (witnesses && game.stink > 35) game.sus += (game.stink - 35) * .12 * dt;   // they can smell it
+  game.sus = clamp(game.sus, 0, 100);
+  game.time -= dt;
+
+  const [text, color] = covered ? ['COVER NOISE! Let it out!', '#4f8a2c']
+    : !witnesses ? (lift.state === 'moving' && lift.t < 1.5 ? ['Doors opening soon...', '#a8661c'] : ["You're alone! Let it out!", '#4f8a2c'])
+    : game.stink > 35 ? ['They can smell something...', '#a8661c'] : ['Hold it! People are listening.', '#a3352c'];
+  $('status').textContent = text; $('status').style.background = color;
+
+  if (game.gas <= 0) finish('won', 'Sweet relief!', `Nobody suspected a thing. You had ${Math.ceil(game.time)} seconds left. Next time, lunch is chili.`, `Start level ${game.level + 1}`);
+  else if (game.sus >= 100) finish('caught', 'Busted!', 'Everyone knows it was you. You will be taking the stairs from now on.', 'Try again');
+  else if (game.gas >= 100) finish('burst', 'Total disaster!', 'You held it too long and it all came out at once. They heard it on every floor.', 'Try again');
+  else if (game.time <= 0) finish('late', "Time's up!", "This is your floor, and you're walking into the big meeting still full of gas.", 'Try again');
+}
+function drawHud() {
+  $('gas').style.width = clamp(game.gas, 0, 100) + '%';
+  $('gas').style.background = game.gas > 85 ? '#ff5b4d' : game.gas > 60 ? '#ffc24d' : '#8fd14f';
+  $('sus').style.width = game.sus + '%';
+  $('level').textContent = 'Level ' + game.level;
+  $('time').textContent = Math.max(0, Math.ceil(game.time)) + ' seconds left';
+}
+
+// ---------- Controls ----------
+const press = on => { holding = on && game.mode === 'play'; };
+addEventListener('keydown', e => { if (e.code === 'Space' && game.mode === 'play') { e.preventDefault(); press(true); } });
+addEventListener('keyup', e => { if (e.code === 'Space') press(false); });
+$('toot').onpointerdown = e => { e.preventDefault(); press(true); };
+addEventListener('pointerup', () => press(false));
+addEventListener('pointercancel', () => press(false));
+addEventListener('blur', () => press(false));
+$('go').onclick = start;
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.fov = camera.aspect < 1 ? 85 : 68;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+chooseFloor();
+hallSign.redraw(1);
+
+let last = performance.now();
+renderer.setAnimationLoop(time => {
+  const dt = clamp((time - last) / 1000, 0, .05);
+  last = time;
+  if (game.mode === 'play') play(dt);
+  updatePeople(dt);
+  updatePuffs(dt);
+  const shake = game.releasing ? .012 : lift.state === 'moving' && game.mode === 'play' ? .002 : 0;
+  camera.position.set(rand(-shake, shake), 1.62 + rand(-shake, shake), 1.75);
+  camera.lookAt(0, 1.42, -1.7);
+  drawHud();
+  drawBubble();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
